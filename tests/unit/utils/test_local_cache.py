@@ -7,6 +7,7 @@ import pytest
 
 from src.mcp_atlassian.utils.local_cache import (
     build_header_comment,
+    cleanup_markdown,
     get_cache_dir,
     page_md_path,
     page_meta_path,
@@ -86,6 +87,66 @@ class TestHeaderComment:
         stripped = strip_header_comment(content)
         assert stripped.startswith("Some text")
         assert "CONFLUENCE SYNC" in stripped  # second header remains
+
+
+class TestCleanupMarkdown:
+    def test_strips_anchor_from_heading(self):
+        content = "implementation-planImplementation Plan\n------"
+        result = cleanup_markdown(content)
+        assert result.startswith("Implementation Plan")
+        assert "implementation-plan" not in result
+
+    def test_strips_anchor_from_setext_heading(self):
+        content = (
+            "background-infoBackground Info\n"
+            "------------------------------\n"
+        )
+        result = cleanup_markdown(content)
+        assert result.startswith("Background Info")
+
+    def test_preserves_normal_headings(self):
+        content = "## Normal Heading\n\nSome text"
+        assert cleanup_markdown(content) == content
+
+    def test_preserves_kebab_case_in_non_heading_context(self):
+        # A kebab-case word followed by lowercase should NOT be stripped
+        content = "use my-variable here"
+        assert cleanup_markdown(content) == content
+
+    def test_fixes_code_block_with_language(self):
+        content = "Defaultjavascriptvar x = 1;\nvar y = 2;"
+        result = cleanup_markdown(content)
+        assert result.startswith("```javascript")
+        assert "var x = 1;" in result
+        assert result.strip().endswith("```")
+        assert "Default" not in result
+
+    def test_fixes_code_block_none_language(self):
+        content = "DefaultnoneQLI (Quote Line Item)"
+        result = cleanup_markdown(content)
+        assert result.startswith("```\n")
+        assert "QLI (Quote Line Item)" in result
+        assert "Default" not in result
+
+    def test_preserves_non_code_text(self):
+        content = "This is a normal paragraph with no code."
+        assert cleanup_markdown(content) == content
+
+    def test_multiple_anchors_and_code_blocks(self):
+        content = (
+            "my-headingMy Heading\n"
+            "----------\n\n"
+            "Some text\n\n"
+            "Defaultjavascriptconsole.log('hi');\n\n"
+            "another-sectionAnother Section\n"
+            "----------\n"
+        )
+        result = cleanup_markdown(content)
+        assert "my-heading" not in result
+        assert "My Heading" in result
+        assert "```javascript" in result
+        assert "another-section" not in result
+        assert "Another Section" in result
 
 
 class TestWriteAndReadCheckout:

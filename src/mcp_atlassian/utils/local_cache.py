@@ -16,6 +16,26 @@ logger = logging.getLogger(__name__)
 
 _HEADER_PATTERN = re.compile(r"^<!-- CONFLUENCE SYNC:.*?-->\r?\n?")
 
+# Matches anchor IDs concatenated with heading text.
+# Confluence anchors become e.g. "implementation-planImplementation Plan"
+# where the kebab-case slug is prepended to the actual title.
+_ANCHOR_HEADING_PATTERN = re.compile(
+    r"^([a-z0-9]+(?:-[a-z0-9]+)+)([A-Z0-9])", re.MULTILINE
+)
+
+# Matches code blocks that lost their fences during HTML-to-markdown
+# conversion. Confluence code macros become e.g.
+# "Defaultjavascriptvar x = 1;" where "Default" is the theme and
+# "javascript" is the language.
+_CODE_BLOCK_LANGUAGES = (
+    "javascript|python|java|sql|bash|sh|xml|html|css|json|yaml"
+    "|groovy|ruby|php|csharp|typescript|powershell|text|none"
+)
+_CODE_BLOCK_PATTERN = re.compile(
+    rf"Default({_CODE_BLOCK_LANGUAGES})(.*?)(?=\n\n|\Z)",
+    re.DOTALL,
+)
+
 
 def validate_page_id(page_id: str) -> None:
     """Validate that *page_id* is numeric to prevent path traversal.
@@ -92,6 +112,38 @@ def strip_header_comment(content: str) -> str:
     return _HEADER_PATTERN.sub("", content, count=1)
 
 
+def cleanup_markdown(content: str) -> str:
+    """Clean up markdown converted from Confluence storage format.
+
+    Fixes common conversion artifacts:
+    - Anchor IDs concatenated with heading text
+    - Code blocks missing fences (theme+language prepended to code)
+
+    Args:
+        content: Raw markdown from the Confluence converter.
+
+    Returns:
+        Cleaned markdown suitable for local editing.
+    """
+
+    def _fix_anchor_heading(match: re.Match) -> str:
+        # Keep only the actual heading text (the uppercase start)
+        return match.group(2)
+
+    content = _ANCHOR_HEADING_PATTERN.sub(_fix_anchor_heading, content)
+
+    def _fix_code_block(match: re.Match) -> str:
+        lang = match.group(1)
+        code = match.group(2)
+        if lang == "none":
+            lang = ""
+        return f"```{lang}\n{code}\n```"
+
+    content = _CODE_BLOCK_PATTERN.sub(_fix_code_block, content)
+
+    return content
+
+
 def write_checkout(
     page_id: str,
     title: str,
@@ -115,6 +167,7 @@ def write_checkout(
     md_path = page_md_path(page_id)
     meta_path = page_meta_path(page_id)
 
+    content = cleanup_markdown(content)
     header = build_header_comment(page_id, title)
     md_path.write_text(f"{header}\n{content}", encoding="utf-8")
     meta_path.write_text(
