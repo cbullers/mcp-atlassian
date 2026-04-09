@@ -4,6 +4,7 @@ import base64
 import json
 import logging
 import mimetypes
+from datetime import datetime, timezone
 from typing import Annotated
 
 from fastmcp import Context, FastMCP
@@ -15,6 +16,11 @@ from mcp_atlassian.models.confluence import ConfluenceAttachment
 from mcp_atlassian.servers.dependencies import get_confluence_fetcher
 from mcp_atlassian.utils.decorators import (
     check_write_access,
+)
+from mcp_atlassian.utils.local_cache import (
+    read_checkout,
+    update_meta_version,
+    write_checkout,
 )
 from mcp_atlassian.utils.media import is_image_attachment
 
@@ -1809,3 +1815,289 @@ async def get_page_images(
         ),
     )
     return contents
+
+
+@confluence_mcp.tool(
+    tags={"confluence", "read"},
+    annotations={"title": "Checkout Page", "readOnlyHint": False},
+)
+async def checkout_page(
+    ctx: Context,
+    page_id: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Confluence page ID (numeric ID, can be found in the page URL). "
+                "For example, in the URL 'https://example.atlassian.net/wiki/spaces/TEAM/pages/123456789/Page+Title', "
+                "the page ID is '123456789'. "
+                "Provide this OR both 'title' and 'space_key'. If page_id is provided, title and space_key will be ignored."
+            ),
+            default=None,
+        ),
+        BeforeValidator(lambda x: str(x) if x is not None else None),
+    ] = None,
+    title: Annotated[
+        str | None,
+        Field(
+            description=(
+                "The exact title of the Confluence page. Use this with 'space_key' if 'page_id' is not known."
+            ),
+            default=None,
+        ),
+    ] = None,
+    space_key: Annotated[
+        str | None,
+        Field(
+            description=(
+                "The key of the Confluence space where the page resides (e.g., 'DEV', 'TEAM'). Required if using 'title'."
+            ),
+            default=None,
+        ),
+    ] = None,
+) -> str:
+    """Checkout a Confluence page to a local file for editing.
+
+    Fetches the page content and saves it as a Markdown file at
+    ``~/.confluence/pages/{page_id}.md``. Returns the local file path
+    so the page can be edited with standard file tools, then pushed
+    back with ``confluence_push``.
+
+    Args:
+        ctx: The FastMCP context.
+        page_id: Confluence page ID. If provided, 'title' and 'space_key' are ignored.
+        title: The exact title of the page. Must be used with 'space_key'.
+        space_key: The key of the space. Must be used with 'title'.
+
+    Returns:
+        JSON string with local file path and page metadata (not the content).
+    """
+    confluence_fetcher = await get_confluence_fetcher(ctx)
+    page_object = None
+
+    if page_id:
+        if title or space_key:
+            logger.warning(
+                "page_id was provided; title and space_key parameters will be ignored."
+            )
+        try:
+            page_id_str = str(page_id)
+            page_object = confluence_fetcher.get_page_content(
+                page_id_str, convert_to_markdown=True
+            )
+        except Exception as e:
+            logger.error(f"Error fetching page by ID '{page_id}': {e}")
+            return json.dumps(
+                {"error": f"Failed to retrieve page by ID '{page_id}': {e}"},
+                indent=2,
+                ensure_ascii=False,
+            )
+    elif title and space_key:
+        page_object = confluence_fetcher.get_page_by_title(
+            space_key, title, convert_to_markdown=True
+        )
+        if not page_object:
+            return json.dumps(
+                {
+                    "error": f"Page with title '{title}' not found in space '{space_key}'."
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+    else:
+        raise ValueError(
+            "Either 'page_id' OR both 'title' and 'space_key' must be provided."
+        )
+
+    if not page_object:
+        return json.dumps(
+            {"error": "Page not found with the provided identifiers."},
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    resolved_page_id = str(page_object.id)
+    page_title = page_object.title or ""
+    space_key_val = page_object.space.key if page_object.space else ""
+    version_number = page_object.version.number if page_object.version else 0
+    page_url = page_object.url or ""
+
+    metadata = {
+        "page_id": resolved_page_id,
+        "title": page_title,
+        "space_key": space_key_val,
+        "version": version_number,
+        "checkout_timestamp": datetime.now(timezone.utc).isoformat(),
+        "confluence_url": page_url,
+        "content_format": "markdown",
+    }
+
+    try:
+        md_path = write_checkout(
+            page_id=resolved_page_id,
+            title=page_title,
+            content=page_object.content or "",
+            metadata=metadata,
+        )
+    except OSError as e:
+        logger.error(f"Failed to write checkout for page {resolved_page_id}: {e}")
+        return json.dumps(
+            {"error": f"Failed to write local file: {e}"},
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    return json.dumps(
+        {
+            "status": "checked_out",
+            "file_path": str(md_path),
+            "page_id": resolved_page_id,
+            "title": page_title,
+            "space_key": space_key_val,
+            "version": version_number,
+            "confluence_url": page_url,
+            "instructions": "Edit the file at file_path using Read/Edit tools, then use confluence_push to publish changes.",
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
+@confluence_mcp.tool(
+    tags={"confluence", "write"},
+    annotations={"title": "Push Page", "destructiveHint": True},
+)
+@check_write_access
+async def push_page(
+    ctx: Context,
+    page_id: Annotated[
+        str,
+        Field(
+            description="The page ID to push (must match a previously checked-out page)."
+        ),
+        BeforeValidator(lambda x: str(x) if x is not None else None),
+    ],
+    version_comment: Annotated[
+        str | None,
+        Field(
+            description="Optional comment for this version.",
+            default=None,
+        ),
+    ] = None,
+    force: Annotated[
+        bool,
+        Field(
+            description=(
+                "Skip conflict detection and overwrite remote even if it changed "
+                "since checkout. Use with caution."
+            ),
+            default=False,
+        ),
+    ] = False,
+) -> str:
+    """Push a locally edited Confluence page back to Confluence.
+
+    Reads the local file at ``~/.confluence/pages/{page_id}.md`` and
+    updates the remote Confluence page. Performs conflict detection by
+    comparing the version at checkout with the current remote version.
+
+    Args:
+        ctx: The FastMCP context.
+        page_id: The page ID to push (matches the checked-out file name).
+        version_comment: Optional comment for this version.
+        force: Skip conflict check and overwrite remote.
+
+    Returns:
+        JSON string with push result, version info, and page URL.
+    """
+    # Read local checkout
+    try:
+        content, metadata = read_checkout(page_id)
+    except FileNotFoundError as e:
+        return json.dumps(
+            {"error": str(e)},
+            indent=2,
+            ensure_ascii=False,
+        )
+    except ValueError as e:
+        return json.dumps(
+            {"error": str(e)},
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    confluence_fetcher = await get_confluence_fetcher(ctx)
+    local_version = metadata.get("version", 0)
+
+    # Conflict detection
+    if not force:
+        try:
+            remote_page = confluence_fetcher.get_page_content(
+                page_id, convert_to_markdown=False
+            )
+            remote_version = (
+                remote_page.version.number if remote_page.version else 0
+            )
+        except Exception as e:
+            logger.error(f"Error checking remote version for page {page_id}: {e}")
+            return json.dumps(
+                {"error": f"Failed to check remote version: {e}"},
+                indent=2,
+                ensure_ascii=False,
+            )
+
+        if remote_version != local_version:
+            return json.dumps(
+                {
+                    "error": "conflict",
+                    "message": (
+                        f"Remote page has been modified since checkout. "
+                        f"Local version: {local_version}, remote version: {remote_version}. "
+                        f"Use force=True to overwrite, or re-checkout to get the latest version."
+                    ),
+                    "local_version": local_version,
+                    "remote_version": remote_version,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+
+    # Push content
+    page_title = metadata.get("title", "")
+    try:
+        updated_page = confluence_fetcher.update_page(
+            page_id=page_id,
+            title=page_title,
+            body=content,
+            is_markdown=True,
+            version_comment=version_comment or "",
+        )
+    except Exception as e:
+        logger.error(f"Error pushing page {page_id}: {e}")
+        return json.dumps(
+            {"error": f"Failed to push page: {e}"},
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    # Update sidecar with new version
+    new_version = updated_page.version.number if updated_page.version else 0
+    try:
+        update_meta_version(page_id, new_version)
+    except OSError as e:
+        logger.warning(
+            f"Push succeeded but failed to update local metadata: {e}"
+        )
+
+    return json.dumps(
+        {
+            "status": "pushed",
+            "page_id": page_id,
+            "title": page_title,
+            "old_version": local_version,
+            "new_version": new_version,
+            "confluence_url": updated_page.url or metadata.get("confluence_url", ""),
+            "message": "Page updated successfully.",
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
