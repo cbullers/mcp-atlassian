@@ -31,7 +31,11 @@ class PagesMixin(ConfluenceClient):
         return None
 
     def get_page_content(
-        self, page_id: str, *, convert_to_markdown: bool = True
+        self,
+        page_id: str,
+        *,
+        convert_to_markdown: bool = True,
+        skip_preprocessing: bool = False,
     ) -> ConfluencePage:
         """
         Get content of a specific page.
@@ -40,6 +44,9 @@ class PagesMixin(ConfluenceClient):
             page_id: The ID of the page to retrieve
             convert_to_markdown: When True, returns content in markdown format,
                                otherwise returns raw HTML (keyword-only)
+            skip_preprocessing: When True, returns raw Confluence storage
+                format (XHTML) without any preprocessing. Useful for
+                lossless round-trip editing. Overrides convert_to_markdown.
 
         Returns:
             ConfluencePage model containing the page content and metadata
@@ -85,16 +92,27 @@ class PagesMixin(ConfluenceClient):
             page_attachments = (
                 page.get("children", {}).get("attachment", {}).get("results", [])
             )
-            processed_html, processed_markdown = self.preprocessor.process_html_content(
-                content,
-                space_key=space_key,
-                confluence_client=self.confluence,
-                content_id=page_id_str,
-                attachments=page_attachments,
-            )
-
-            # Use the appropriate content format based on the convert_to_markdown flag
-            page_content = processed_markdown if convert_to_markdown else processed_html
+            if skip_preprocessing:
+                page_content = content
+                content_fmt = "storage"
+            else:
+                processed_html, processed_markdown = (
+                    self.preprocessor.process_html_content(
+                        content,
+                        space_key=space_key,
+                        confluence_client=self.confluence,
+                        content_id=page_id_str,
+                        attachments=page_attachments,
+                    )
+                )
+                page_content = (
+                    processed_markdown
+                    if convert_to_markdown
+                    else processed_html
+                )
+                content_fmt = (
+                    "markdown" if convert_to_markdown else "storage"
+                )
 
             # Fetch page emoji from content properties
             emoji = self._get_page_emoji(page_id)
@@ -104,9 +122,8 @@ class PagesMixin(ConfluenceClient):
                 page,
                 base_url=self.config.url,
                 include_body=True,
-                # Override content with our processed version
                 content_override=page_content,
-                content_format="storage" if not convert_to_markdown else "markdown",
+                content_format=content_fmt,
                 is_cloud=self.config.is_cloud,
                 emoji=emoji,
             )
@@ -298,7 +315,12 @@ class PagesMixin(ConfluenceClient):
             return False
 
     def get_page_by_title(
-        self, space_key: str, title: str, *, convert_to_markdown: bool = True
+        self,
+        space_key: str,
+        title: str,
+        *,
+        convert_to_markdown: bool = True,
+        skip_preprocessing: bool = False,
     ) -> ConfluencePage | None:
         """
         Get a specific page by its title from a Confluence space.
@@ -308,6 +330,9 @@ class PagesMixin(ConfluenceClient):
             title: The title of the page to retrieve
             convert_to_markdown: When True, returns content in markdown format,
                                otherwise returns raw HTML (keyword-only)
+            skip_preprocessing: When True, returns raw Confluence storage
+                format (XHTML) without any preprocessing. Overrides
+                convert_to_markdown.
 
         Returns:
             ConfluencePage model containing the page content and metadata, or None if not found
@@ -332,15 +357,26 @@ class PagesMixin(ConfluenceClient):
                     f"Page {page.get('id', 'unknown')} missing body.storage.value: {e}"
                 )
                 content = ""
-            processed_html, processed_markdown = self.preprocessor.process_html_content(
-                content,
-                space_key=space_key,
-                confluence_client=self.confluence,
-                content_id=str(page.get("id", "")),
-            )
-
-            # Use the appropriate content format based on the convert_to_markdown flag
-            page_content = processed_markdown if convert_to_markdown else processed_html
+            if skip_preprocessing:
+                page_content = content
+                content_fmt = "storage"
+            else:
+                processed_html, processed_markdown = (
+                    self.preprocessor.process_html_content(
+                        content,
+                        space_key=space_key,
+                        confluence_client=self.confluence,
+                        content_id=str(page.get("id", "")),
+                    )
+                )
+                page_content = (
+                    processed_markdown
+                    if convert_to_markdown
+                    else processed_html
+                )
+                content_fmt = (
+                    "markdown" if convert_to_markdown else "storage"
+                )
 
             # Fetch page emoji from content properties
             emoji = self._get_page_emoji(str(page.get("id", "")))
@@ -350,9 +386,8 @@ class PagesMixin(ConfluenceClient):
                 page,
                 base_url=self.config.url,
                 include_body=True,
-                # Override content with our processed version
                 content_override=page_content,
-                content_format="storage" if not convert_to_markdown else "markdown",
+                content_format=content_fmt,
                 is_cloud=self.config.is_cloud,
                 emoji=emoji,
             )
